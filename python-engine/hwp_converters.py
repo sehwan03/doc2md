@@ -6,7 +6,9 @@ any built-in MarkItDown converter.
 
 from __future__ import annotations
 
+import base64
 import io
+import posixpath
 import re
 import struct
 import zipfile
@@ -94,6 +96,87 @@ def _join_blocks(blocks: List[str]) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Shared helpers for embedded objects (pictures, equations, charts)
+# ---------------------------------------------------------------------------
+
+_IMAGE_MIME = {
+    "jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "gif": "image/gif",
+    "bmp": "image/bmp", "dib": "image/bmp", "tif": "image/tiff", "tiff": "image/tiff",
+    "wmf": "image/x-wmf", "emf": "image/x-emf", "svg": "image/svg+xml", "webp": "image/webp",
+}
+
+
+def image_markdown(blob: bytes, ext: str) -> str:
+    """Data-URI image; md_images later moves it to a file and resizes it."""
+    mime = _IMAGE_MIME.get(ext.lower().lstrip("."))
+    if not blob or not mime:
+        return ""
+    return f"![](data:{mime};base64,{base64.b64encode(blob).decode('ascii')})"
+
+
+def equation_markdown(script: str) -> str:
+    script = " ".join((script or "").split())
+    return f"[수식] {script}" if script else ""
+
+
+OLE_NOTE = "(OLE 개체: 내용을 변환하지 못했습니다)"
+
+
+def chart_markdown(xml: bytes) -> str:
+    """Turn an OOXML chart part (c:chartSpace) into a small data table."""
+    try:
+        root = ET.fromstring(xml)
+    except ET.ParseError:
+        return ""
+
+    def texts(el, name):
+        return [t.text or "" for t in el.iter() if _local(t.tag) == name]
+
+    def points(el):
+        pts = {}
+        for pt in el.iter():
+            if _local(pt.tag) == "pt":
+                v = _find_child(pt, "v")
+                if v is not None:
+                    pts[int(pt.get("idx", len(pts)))] = (v.text or "").strip()
+        return [pts[k] for k in sorted(pts)]
+
+    title = ""
+    for el in root.iter():
+        if _local(el.tag) == "title":
+            title = "".join(texts(el, "t")).strip()
+            break
+
+    series = []
+    for ser in root.iter():
+        if _local(ser.tag) != "ser":
+            continue
+        name, cats, vals = "", [], []
+        for ch in ser:
+            n = _local(ch.tag)
+            if n == "tx":
+                name = " ".join(t for t in texts(ch, "v") + texts(ch, "t") if t).strip()
+            elif n in ("cat", "xVal"):
+                cats = points(ch)
+            elif n in ("val", "yVal"):
+                vals = points(ch)
+        if vals:
+            series.append((name or f"계열{len(series) + 1}", cats, vals))
+    if not series:
+        return f"[차트] {title}".strip() if title else ""
+
+    cats = max((s[1] for s in series), key=len)
+    n = max(len(cats), max(len(s[2]) for s in series))
+    head = ["항목"] + [_escape_cell(s[0]) for s in series]
+    lines = ["| " + " | ".join(head) + " |", "| " + " | ".join(["---"] * len(head)) + " |"]
+    for i in range(n):
+        row = [_escape_cell(cats[i]) if i < len(cats) else str(i + 1)]
+        row += [s[2][i] if i < len(s[2]) else "" for s in series]
+        lines.append("| " + " | ".join(row) + " |")
+    return (f"[차트] {title}\n" if title else "[차트]\n") + "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
 # HWPX (OWPML, zip + XML)
 # ---------------------------------------------------------------------------
 
@@ -120,6 +203,8 @@ class HwpxConverter(DocumentConverter):
         data = file_stream.read()
         blocks: List[str] = []
         with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            self._zf = zf
+            self._bins = self._manifest(zf)
             sections = []
             for name in zf.namelist():
                 m = re.match(r"Contents/section(\d+)\.xml$", name, re.IGNORECASE)
@@ -133,6 +218,73 @@ class HwpxConverter(DocumentConverter):
                     if _local(child.tag) == "p":
                         self._paragraph(child, blocks)
         return DocumentConverterResult(markdown=_join_blocks(blocks))
+
+    # -- embedded objects ---------------------------------------------------------
+
+    @staticmethod
+    def _manifest(zf: zipfile.ZipFile) -> dict:
+        """binaryItemIDRef -> zip member, from Contents/content.hpf."""
+        bins: dict = {}
+        names = {n.lower(): n for n in zf.namelist()}
+        hpf = names.get("contents/content.hpf")
+        if hpf:
+            try:
+                root = ET.fromstring(zf.read(hpf))
+                for item in root.iter():
+                    if _local(item.tag) == "item" and item.get("id") and item.get("href"):
+                        href = item.get("href").lstrip("/")
+                        member = names.get(href.lower()) or names.get(posixpath.join("contents", href).lower())
+                        if member:
+                            bins[item.get("id")] = member
+            except ET.ParseError:
+                pass
+        # Fallback: BinData/<id>.<ext>
+        for low, real in names.items():
+            if low.startswith("bindata/"):
+                bins.setdefault(posixpath.splitext(posixpath.basename(real))[0], real)
+        return bins
+
+    def _read(self, member: str) -> bytes:
+        try:
+            return self._zf.read(member)
+        except KeyError:
+            return b""
+
+    def _object_md(self, item: ET.Element) -> List[str]:
+        """Markdown for a picture / equation / chart / OLE object (or a group of them)."""
+        n = _local(item.tag)
+        if n == "pic":
+            out = []
+            for sub in item.iter():
+                ref = sub.get("binaryItemIDRef") if _local(sub.tag) == "img" else None
+                if ref and ref in self._bins:
+                    member = self._bins[ref]
+                    md = image_markdown(self._read(member), posixpath.splitext(member)[1])
+                    if md:
+                        out.append(md)
+                    break
+            caption = self._caption(item)
+            if caption:
+                out.append(caption)
+            return out
+        if n == "equation":
+            script = _find_child(item, "script")
+            md = equation_markdown(script.text if script is not None else "")
+            return [md] if md else []
+        if n == "chart":
+            ref = (item.get("chartIDRef") or "").lstrip("/")
+            names = {m.lower(): m for m in self._zf.namelist()}
+            member = names.get(ref.lower())
+            md = chart_markdown(self._read(member)) if member else ""
+            return [md or "[차트]"]
+        if n == "ole":
+            return [OLE_NOTE]
+        if n == "container":
+            out: List[str] = []
+            for ch in item:
+                out.extend(self._object_md(ch))
+            return out
+        return []
 
     # -- paragraph / run handling -------------------------------------------------
 
@@ -158,17 +310,36 @@ class HwpxConverter(DocumentConverter):
                     md = self._table(item)
                     if md:
                         blocks.append(md)
+                elif name in ("pic", "equation", "chart", "ole", "container"):
+                    objs = self._object_md(item)
+                    if name == "equation":
+                        buf.extend(" " + o + " " for o in objs)  # equations stay inline
+                    elif objs:
+                        flush()
+                        blocks.extend(objs)
+                    if name == "container":
+                        self._draw_text(item, buf)
                 else:
-                    # Other inline objects (pictures, shapes, ...) may contain text.
-                    for sub in item.iter():
-                        if _local(sub.tag) == "drawText":
-                            for sp in sub.iter():
-                                if _local(sp.tag) == "p":
-                                    t = self._plain_text(sp)
-                                    if t:
-                                        buf.append(t + "\n")
-                            break
+                    # Other inline objects (shapes, text boxes, ...) may contain text.
+                    self._draw_text(item, buf)
         flush()
+
+    def _draw_text(self, item: ET.Element, buf: List[str]) -> None:
+        """Text inside shapes / text boxes (each drawText once, nested ones included)."""
+        for sub in item.iter():
+            if _local(sub.tag) == "drawText":
+                for sp in sub.iter():
+                    if _local(sp.tag) == "p":
+                        t = self._plain_text(sp)
+                        if t:
+                            buf.append(t + "\n")
+
+    def _caption(self, item: ET.Element) -> str:
+        cap = _find_child(item, "caption")
+        if cap is None:
+            return ""
+        parts = [self._plain_text(p) for p in cap.iter() if _local(p.tag) == "p"]
+        return " ".join(t for t in parts if t)
 
     @staticmethod
     def _t_text(t: ET.Element) -> str:
@@ -198,6 +369,9 @@ class HwpxConverter(DocumentConverter):
                     out.append(self._t_text(item))
                 elif n == "tbl":
                     out.append(" ".join(self._flatten_table(item)))
+                elif n in ("pic", "equation", "chart", "ole", "container"):
+                    # Inside table cells objects stay inline (images as inline links).
+                    out.append(" " + " ".join(self._object_md(item)) + " ")
         return "".join(out).strip()
 
     def _flatten_table(self, tbl: ET.Element) -> List[str]:
@@ -253,6 +427,13 @@ HWPTAG_PARA_TEXT = HWPTAG_BEGIN + 51  # 67
 HWPTAG_CTRL_HEADER = HWPTAG_BEGIN + 55  # 71
 HWPTAG_LIST_HEADER = HWPTAG_BEGIN + 56  # 72
 HWPTAG_TABLE = HWPTAG_BEGIN + 61  # 77
+HWPTAG_SHAPE_COMPONENT_OLE = HWPTAG_BEGIN + 68  # 84
+HWPTAG_SHAPE_COMPONENT_PICTURE = HWPTAG_BEGIN + 69  # 85
+HWPTAG_EQEDIT = HWPTAG_BEGIN + 72  # 88
+
+# Picture record: border colour/width/attr (12) + 4 corner points (32) + crop
+# rect (16) + inner margins (8) + brightness, contrast, effect (3) -> BinItem ID.
+_PIC_BINID_OFFSET = 71
 
 
 def _ctrl_id(s: str) -> int:
@@ -347,6 +528,13 @@ class HwpConverter(DocumentConverter):
             if props & 0x04:
                 raise ValueError("배포용(DRM) HWP 문서는 변환할 수 없습니다.")
 
+            self._ole, self._compressed = ole, compressed
+            self._bins = {}
+            for entry in ole.listdir(streams=True, storages=False):
+                m = re.match(r"BIN([0-9A-Fa-f]{4})\.(\w+)$", entry[-1]) if entry[0] == "BinData" else None
+                if m:
+                    self._bins[int(m.group(1), 16)] = ("/".join(entry), m.group(2))
+
             sections = []
             for entry in ole.listdir(streams=True, storages=False):
                 if len(entry) == 2 and entry[0] == "BodyText":
@@ -421,9 +609,40 @@ class HwpConverter(DocumentConverter):
                 stack[-1].current = cell
             elif tag == HWPTAG_PARA_TEXT:
                 add_text(_parse_para_text(data))
+            elif tag == HWPTAG_SHAPE_COMPONENT_PICTURE and len(data) >= _PIC_BINID_OFFSET + 2:
+                (bin_id,) = struct.unpack_from("<H", data, _PIC_BINID_OFFSET)
+                md = self._bin_image(bin_id)
+                if md:
+                    add_text(md)
+            elif tag == HWPTAG_EQEDIT and len(data) >= 6:
+                (n,) = struct.unpack_from("<H", data, 4)
+                script = data[6 : 6 + n * 2].decode("utf-16-le", errors="ignore")
+                md = equation_markdown(script)
+                if md:
+                    add_text(md)
+            elif tag == HWPTAG_SHAPE_COMPONENT_OLE:
+                add_text(OLE_NOTE)
 
         while stack:
             close_top()
+
+    def _bin_image(self, bin_id: int) -> str:
+        """Picture stored in BinData/BINxxxx.<ext>, as a data-URI image."""
+        entry = self._bins.get(bin_id)
+        if entry is None:
+            return ""
+        name, ext = entry
+        try:
+            raw = self._ole.openstream(name).read()
+        except OSError:
+            return ""
+        blob = raw
+        if self._compressed:
+            try:
+                blob = zlib.decompress(raw, -15)
+            except zlib.error:
+                blob = raw  # stored uncompressed (per-item setting)
+        return image_markdown(blob, ext)
 
     @staticmethod
     def _render(ctx: _TableCtx) -> str:

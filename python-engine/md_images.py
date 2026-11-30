@@ -34,7 +34,10 @@ _DATA_IMG_RE = re.compile(
     r"(?:\s+\"[^\"]*\")?\s*\)"
 )
 _SLIDE_RE = re.compile(r"<!-- Slide number: (\d+) -->")
-_OWN_FILE_RE = re.compile(r"^(s\d+_\d+|img\d+)\.(png|jpg|svg|bin|emf|wmf|gif|tif|tiff|bmp|webp)$")
+# Slide (PPTX) and page (PDF) markers used to name and label images.
+_UNIT_RE = re.compile(r"<!-- (Slide|Page) number: (\d+) -->")
+_UNIT_NAMES = {"Slide": ("s", "슬라이드"), "Page": ("p", "페이지")}
+_OWN_FILE_RE = re.compile(r"^([sp]\d+_\d+|img\d+)\.(png|jpg|svg|bin|emf|wmf|gif|tif|tiff|bmp|webp)$")
 
 _RAW_EXT = {
     "image/svg+xml": "svg",
@@ -130,17 +133,17 @@ def extract_images(markdown: str, md_path: str | None) -> str:
     if img_dir is not None:
         _clear_previous(img_dir)
 
-    slides = [(m.start(), int(m.group(1))) for m in _SLIDE_RE.finditer(markdown)]
+    units = [(m.start(), m.group(1), int(m.group(2))) for m in _UNIT_RE.finditer(markdown)]
     seen: dict[str, str] = {}      # sha1 -> replacement note for repeats
-    per_slide: dict[int, int] = {}
+    per_unit: dict[tuple, int] = {}
     counter = 0
 
-    def slide_at(pos: int) -> int | None:
+    def unit_at(pos: int):
         current = None
-        for start, num in slides:
+        for start, kind, num in units:
             if start > pos:
                 break
-            current = num
+            current = (kind, num)
         return current
 
     def replace(m: re.Match) -> str:
@@ -156,11 +159,13 @@ def extract_images(markdown: str, md_path: str | None) -> str:
         if digest in seen:
             return seen[digest]
 
-        slide = slide_at(m.start())
-        if slide is not None:
-            per_slide[slide] = per_slide.get(slide, 0) + 1
-            stem = f"s{slide:02d}_{per_slide[slide]:02d}"
-            label = f"슬라이드{slide} 그림{per_slide[slide]}"
+        unit = unit_at(m.start())
+        if unit is not None:
+            per_unit[unit] = per_unit.get(unit, 0) + 1
+            prefix, word = _UNIT_NAMES[unit[0]]
+            n, k = unit[1], per_unit[unit]
+            stem = f"{prefix}{n:02d}_{k:02d}"
+            label = f"{word}{n} 그림{k}"
         else:
             counter += 1
             stem = f"img{counter:03d}"

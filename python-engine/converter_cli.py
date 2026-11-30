@@ -59,10 +59,13 @@ def convert(path: str, out_md: str | None = None) -> dict:
 
         from markitdown import MarkItDown
         from hwp_converters import HwpConverter, HwpxConverter
+        from pdf_converter import PdfImageConverter
 
         md = MarkItDown(enable_plugins=False)
         md.register_converter(HwpxConverter(), priority=-10.0)
         md.register_converter(HwpConverter(), priority=-10.0)
+        # Falls back to MarkItDown's text-only PdfConverter if it raises.
+        md.register_converter(PdfImageConverter(), priority=-10.0)
 
         # Keep library chatter from corrupting the JSON on stdout.
         with contextlib.redirect_stdout(io.StringIO()):

@@ -41,6 +41,10 @@ def main() -> None:
         "--paths", str(HERE),
         "--hidden-import", "hwp_converters",
         "--hidden-import", "md_images",
+        "--hidden-import", "pdf_converter",
+        # pdfium (native DLL) renders PDF figure regions.
+        "--collect-all", "pypdfium2",
+        "--collect-all", "pypdfium2_raw",
         "--collect-all", "markitdown",
         "--collect-all", "magika",
         "--collect-data", "pdfminer",
