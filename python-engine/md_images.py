@@ -221,6 +221,24 @@ def extract_images(markdown: str, md_path: str | None) -> str:
     return re.sub(r"\n{3,}", "\n\n", result)
 
 
+_ANY_IMG_RE = re.compile(r"!\[(?:\\.|[^\]\\])*\]\([^)]*\)")
+
+
+def strip_images(markdown: str, md_path: str | None) -> str:
+    """Text-only output: drop every image link and the images of an earlier run."""
+    if md_path:
+        img_dir = Path(md_path).parent / images_dir_name(Path(md_path))
+        _clear_previous(img_dir)
+        try:
+            img_dir.rmdir()  # only succeeds when nothing else is left in it
+        except OSError:
+            pass
+    result = _ANY_IMG_RE.sub("", markdown)
+    result = re.sub(r"[ \t]+\n", "\n", result)
+    result = re.sub(r"\n{3,}", "\n\n", result).strip()
+    return result + "\n" if result else ""
+
+
 # --------------------------------------------------------------------------
 # SmartArt text (MarkItDown skips SmartArt graphic frames entirely)
 # --------------------------------------------------------------------------

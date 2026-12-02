@@ -14,7 +14,16 @@ const state = {
   finished: false,
   selectedId: null,
   startedAt: 0,
+  includeImages: loadIncludeImages(),
 };
+
+function loadIncludeImages() {
+  try {
+    return localStorage.getItem("doc2md.includeImages") === "1";
+  } catch {
+    return false;
+  }
+}
 
 const $ = (id) => document.getElementById(id);
 const el = {
@@ -48,6 +57,8 @@ const el = {
   errorText: $("error-text"),
   btnCopy: $("btn-copy"),
   toast: $("toast"),
+  optImages: $("opt-images"),
+  optImagesWrap: $("opt-images-wrap"),
 };
 
 let currentMarkdown = "";
@@ -129,6 +140,8 @@ function renderList() {
   el.fileCount.textContent = state.files.length;
   el.dropzone.classList.toggle("compact", has);
   el.btnReset.disabled = !has || state.running;
+  el.optImages.disabled = state.running;
+  el.optImagesWrap.classList.toggle("disabled", state.running);
   el.btnStart.hidden = !(has && !state.running && !state.finished);
 }
 
@@ -333,7 +346,11 @@ async function startConversion(outputDir) {
   }));
 
   try {
-    const summary = await invoke("convert_batch", { files: payload, outputDir });
+    const summary = await invoke("convert_batch", {
+      files: payload,
+      outputDir,
+      includeImages: state.includeImages,
+    });
     state.running = false;
     state.finished = true;
     renderList();
@@ -426,6 +443,16 @@ async function init() {
   el.btnStart.addEventListener("click", chooseOutputAndStart);
   el.btnReset.addEventListener("click", reset);
   el.btnCopy.addEventListener("click", copyMarkdown);
+  el.optImages.checked = state.includeImages;
+  el.optImages.addEventListener("change", () => {
+    state.includeImages = el.optImages.checked;
+    try {
+      localStorage.setItem("doc2md.includeImages", state.includeImages ? "1" : "0");
+    } catch {
+      /* preference just isn't remembered */
+    }
+    toast(state.includeImages ? "이미지를 파일로 저장하고 마크다운에 링크합니다." : "이미지를 버리고 텍스트만 저장합니다.");
+  });
   el.btnOpen.addEventListener("click", async () => {
     if (!state.outputDir) return;
     try {

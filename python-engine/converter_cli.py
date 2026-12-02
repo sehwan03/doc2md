@@ -1,9 +1,11 @@
 """doc2md converter engine CLI.
 
-Usage: converter-engine <file-path> [--out <markdown-output-path>]
+Usage: converter-engine <file-path> [--out <markdown-output-path>] [--no-images]
 
 With --out, embedded images are written to "<stem>_images/" next to the given
 Markdown path and linked relatively. Without it, images become short notes.
+With --no-images, every image is dropped and only text is written (PDF figure
+regions are not rendered, and labels inside drawings stay in the text).
 
 Writes a single UTF-8 JSON object to stdout:
   {"success": bool, "file_name": str, "markdown": str, "error": str}
@@ -51,7 +53,7 @@ def _write_stdout(payload: bytes) -> None:
         view = view[n:]
 
 
-def convert(path: str, out_md: str | None = None) -> dict:
+def convert(path: str, out_md: str | None = None, images: bool = True) -> dict:
     result = {"success": False, "file_name": os.path.basename(path), "markdown": "", "error": ""}
     try:
         if not os.path.isfile(path):
@@ -71,14 +73,17 @@ def convert(path: str, out_md: str | None = None) -> dict:
         with contextlib.redirect_stdout(io.StringIO()):
             # keep_data_uris hands us the real image bytes; md_images moves them
             # out of the Markdown so no base64 ever reaches the output.
-            converted = md.convert(path, keep_data_uris=True)
+            converted = md.convert(path, keep_data_uris=images)
         markdown = converted.markdown or ""
 
-        from md_images import add_smartart_text, extract_images
+        from md_images import add_smartart_text, extract_images, strip_images
 
         if path.lower().endswith(".pptx"):
             markdown = add_smartart_text(markdown, path)
-        markdown = extract_images(markdown, out_md)
+        if images:
+            markdown = extract_images(markdown, out_md)
+        else:
+            markdown = strip_images(markdown, out_md)
         result["markdown"] = markdown
         result["success"] = True
     except Exception as exc:  # noqa: BLE001
@@ -101,7 +106,9 @@ def main() -> int:
             if i + 1 < len(args):
                 out_md = args[i + 1]
             del args[i : i + 2]
-        res = convert(args[0], out_md)
+        images = "--no-images" not in args
+        args = [a for a in args if a != "--no-images"]
+        res = convert(args[0], out_md, images)
     _write_stdout(json.dumps(res, ensure_ascii=False).encode("utf-8"))
     return 0 if res["success"] else 1
 

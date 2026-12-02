@@ -167,7 +167,12 @@ fn parse_engine_output(stdout: &[u8]) -> Result<EngineResult, String> {
     Err("변환 엔진 응답을 해석할 수 없습니다.".into())
 }
 
-async fn convert_one(app: &AppHandle, file: &TargetFile, output_dir: &Path) -> Result<String, String> {
+async fn convert_one(
+    app: &AppHandle,
+    file: &TargetFile,
+    output_dir: &Path,
+    include_images: bool,
+) -> Result<String, String> {
     let out_path = output_dir.join(&file.relative_out_path);
     if let Some(parent) = out_path.parent() {
         tokio::fs::create_dir_all(parent)
@@ -176,12 +181,17 @@ async fn convert_one(app: &AppHandle, file: &TargetFile, output_dir: &Path) -> R
     }
     let out_arg = out_path.to_string_lossy().to_string();
 
-    // --out lets the engine save extracted images in "<stem>_images/" next to the .md.
+    // --out lets the engine save extracted images in "<stem>_images/" next to the .md;
+    // --no-images drops every image and writes text only.
+    let mut args = vec![file.path.as_str(), "--out", out_arg.as_str()];
+    if !include_images {
+        args.push("--no-images");
+    }
     let command = app
         .shell()
         .sidecar("converter-engine")
         .map_err(|e| format!("변환 엔진을 찾을 수 없습니다: {e}"))?
-        .args([file.path.as_str(), "--out", out_arg.as_str()]);
+        .args(args);
 
     let output = tokio::time::timeout(PER_FILE_TIMEOUT, command.output())
         .await
@@ -212,7 +222,9 @@ async fn convert_batch(
     app: AppHandle,
     files: Vec<TargetFile>,
     output_dir: String,
+    include_images: Option<bool>,
 ) -> Result<BatchSummary, String> {
+    let include_images = include_images.unwrap_or(false);
     let out_root = PathBuf::from(&output_dir);
     tokio::fs::create_dir_all(&out_root)
         .await
@@ -246,7 +258,7 @@ async fn convert_batch(
                 },
             );
 
-            let result = convert_one(&app, &file, &out_root).await;
+            let result = convert_one(&app, &file, &out_root, include_images).await;
             let done = completed.fetch_add(1, Ordering::SeqCst) + 1;
             let payload = match result {
                 Ok(path) => {
